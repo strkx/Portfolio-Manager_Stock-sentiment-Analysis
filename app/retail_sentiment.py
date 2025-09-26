@@ -5,6 +5,12 @@ import praw
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
+# Import tweets from twitter_scraper
+from twitter_scraper import fetch_tweets  
+
+# Import Google News fetcher
+from google_news_fetcher import fetch_google_news
+
 # Load environment variables
 load_dotenv()
 
@@ -19,12 +25,9 @@ reddit = praw.Reddit(
     user_agent=os.getenv("REDDIT_USER_AGENT")
 )
 
-# ---------- Synonym Expansion (basic) ----------
+
+# ---------- Synonym Expansion ----------
 def expand_stock_query(stock_name: str):
-    """
-    Expand stock query with common synonyms / aliases.
-    For now just simple rules; can be replaced with smarter mapping.
-    """
     synonyms = {
         "Reliance Industries": ["Reliance", "RIL", "Jio"],
         "Adani Enterprises": ["Adani", "Adani Group", "Adani Ports", "Adani Green"],
@@ -37,36 +40,23 @@ def expand_stock_query(stock_name: str):
     return list(set(expanded))
 
 
-# ---------- Twitter (Mocked for Now) ----------
-def fetch_recent_tweets(stock_name, max_results=10):
-    """
-    Fetch recent tweets mentioning the stock.
-    (Currently mocked; replace with real scraper later)
-    """
-    return [
-        f"{stock_name} is the future of India's energy sector!",
-        f"Not happy with {stock_name} stock performance this week.",
-        f"{stock_name} launching new green energy plant — bullish news!",
-        f"I’m dumping my {stock_name} shares, not worth the hold.",
-        f"Massive investment by {stock_name} in tech sector. Good move.",
-        f"Avoiding {stock_name} for now. Too volatile.",
-        f"{stock_name} is building a strong EV presence — watch out!",
-        f"Stock looks weak this month... probably better picks than {stock_name}.",
-        f"Big contracts coming in for {stock_name}. Seems promising.",
-        f"{stock_name} is just too big to fail. I'm holding long-term."
-    ][:max_results]
-
-
+# ---------- Build Twitter Prompt ----------
 def build_twitter_prompt(stock_name, tweets):
     tweet_list = "\n".join([f"{i+1}. \"{t}\"" for i, t in enumerate(tweets)])
     return f"""You are a retail sentiment analyst.
 
-Based on the following recent tweets about "{stock_name}", summarize the public sentiment in 3 points:
-1. Overall sentiment (positive, negative, or mixed)
-2. Top reasons for that sentiment
-3. Short summary with key patterns
+Based only on the following tweets about "{stock_name}", summarize the sentiment:
 
-Only focus on actual retail voices (not news headlines or analysts). Avoid sentiment based on price action or technicals.
+Rules:
+- Ignore tweets not related to "{stock_name}" or its industry.
+- Do not generalize across other sectors or companies.
+- Summarize retail investor mood only (ignore pure news/price tickers).
+- If irrelevant tweets exist, ignore them instead of speculating.
+
+Provide:
+1. Overall sentiment (positive, negative, or mixed)
+2. Top reasons for this sentiment (only stock/industry specific)
+3. Short summary with key retail patterns
 
 Tweets:
 {tweet_list}
@@ -75,15 +65,9 @@ Tweets:
 
 # ---------- Reddit ----------
 def fetch_reddit_posts(stock_name, limit=200):
-    """
-    Fetch recent Reddit posts (last 10 days) mentioning the stock.
-    Includes multiple subreddits and filters low-quality posts.
-    """
     subreddits = "stocks+investing+wallstreetbets+IndianStockMarket+IndiaInvestments"
     posts = []
     subreddit = reddit.subreddit(subreddits)
-
-    # Calculate 10-day cutoff
     cutoff = datetime.utcnow() - timedelta(days=10)
 
     for query in expand_stock_query(stock_name):
@@ -92,8 +76,6 @@ def fetch_reddit_posts(stock_name, limit=200):
                 continue
             if not post.selftext and ("http" in post.title.lower()):
                 continue
-
-            # Filter by created_utc (last 10 days only)
             post_time = datetime.utcfromtimestamp(post.created_utc)
             if post_time < cutoff:
                 continue
@@ -101,25 +83,20 @@ def fetch_reddit_posts(stock_name, limit=200):
             text = post.title.strip()
             if post.selftext:
                 text += " " + post.selftext[:300]
-
             posts.append((post.id, text))
 
             if len(posts) >= limit:
                 break
-
     return posts
 
 
 def fetch_reddit_comments(post_ids, max_comments=5):
-    """
-    Fetch top-level comments from a list of post IDs.
-    """
     all_comments = []
     for pid in post_ids:
         submission = reddit.submission(id=pid)
         submission.comments.replace_more(limit=0)
         for c in submission.comments[:max_comments]:
-            if len(c.body.strip()) > 20:  # ignore tiny comments
+            if len(c.body.strip()) > 20:
                 all_comments.append(c.body.strip())
     return all_comments
 
@@ -127,24 +104,19 @@ def fetch_reddit_comments(post_ids, max_comments=5):
 def build_reddit_prompt(stock_name, posts):
     numbered_posts = [f"{i+1}. \"{p[1]}\"" for i, p in enumerate(posts)]
     posts_block = "\n".join(numbered_posts)
-
     return f"""You are a retail sentiment analyst.
 
-Analyze the following Reddit posts about "{stock_name}". Your job is to strictly summarize **actual retail voices**.
+Analyze the following Reddit posts about "{stock_name}". Rules:
+- Ignore unrelated/global news.
+- Summarize only actual retail voices/opinions.
+- If too few relevant posts, say so clearly.
 
-Rules:
-- Ignore posts that do not mention "{stock_name}" directly.
-- If posts are about unrelated global events, do not speculate connections.
-- If there are too few relevant posts, clearly say so instead of guessing.
-- Only summarize personal opinions, concerns, or excitement from users.
-- Avoid price/technical analysis unless explicitly mentioned.
+Provide:
+1. Overall sentiment (positive, negative, mixed, insufficient data)
+2. Top reasons
+3. Short retail summary
 
-Provide your analysis in 3 parts:
-1. Overall sentiment (positive, negative, mixed, or insufficient data)
-2. Top reasons for that sentiment
-3. Short summary with key patterns
-
-Reddit Posts:
+Posts:
 {posts_block}
 """
 
@@ -152,18 +124,40 @@ Reddit Posts:
 def build_reddit_comments_prompt(stock_name, comments):
     numbered_comments = [f"{i+1}. \"{c}\"" for i, c in enumerate(comments)]
     comments_block = "\n".join(numbered_comments)
-
     return f"""You are a retail sentiment analyst.
 
-Analyze the following Reddit **comments** about "{stock_name}". Summarize only the actual voices of retail investors.
+Analyze the following Reddit comments about "{stock_name}". Focus strictly on retail voices.
 
-Provide your analysis in 3 parts:
-1. Overall tone (supportive, critical, skeptical, or mixed)
-2. Common themes or concerns
-3. Short summary highlighting key retail chatter
+Provide:
+1. Tone (supportive, critical, skeptical, or mixed)
+2. Common themes
+3. Short summary
 
-Reddit Comments:
+Comments:
 {comments_block}
+"""
+
+
+# ---------- Google News ----------
+def build_news_prompt(stock_name, news_items):
+    numbered_news = [f"{i+1}. \"{n['title']}\" (sentiment: {n['sentiment']})" for i, n in enumerate(news_items)]
+    news_block = "\n".join(numbered_news)
+    return f"""You are a retail sentiment analyst.
+
+Analyze the following recent news headlines about "{stock_name}".
+
+Rules:
+- Focus only on this company's stock implications.
+- Ignore generic market noise.
+- Summarize retail perception based on these news headlines.
+
+Provide:
+1. Overall sentiment (positive, negative, mixed)
+2. Top reasons
+3. Short summary
+
+News:
+{news_block}
 """
 
 
@@ -194,23 +188,22 @@ if __name__ == "__main__":
 
     print(f"🔍 Analyzing Retail Sentiment for: {stock}")
 
-    # Twitter
-    tweets = fetch_recent_tweets(stock)
+    # Twitter (via twitter_scraper)
+    tweets = fetch_tweets(stock, max_pages=5)
     if tweets:
         twitter_prompt = build_twitter_prompt(stock, tweets)
         print("\n🐦 Twitter Sentiment:\n")
         print(call_perplexity(twitter_prompt))
     else:
-        print("\n🐦 No tweets found.\n")
+        print("\n🐦 No relevant tweets found.\n")
 
-    # Reddit Posts
+    # Reddit Posts + Comments
     posts = fetch_reddit_posts(stock, limit=100)
     if posts:
         reddit_prompt = build_reddit_prompt(stock, posts)
         print("\n👥 Reddit Post Sentiment:\n")
         print(call_perplexity(reddit_prompt))
 
-        # Reddit Comments
         post_ids = [p[0] for p in posts]
         comments = fetch_reddit_comments(post_ids, max_comments=5)
         if comments:
@@ -221,3 +214,12 @@ if __name__ == "__main__":
             print("\n💬 No relevant Reddit comments found.\n")
     else:
         print("\n👥 No relevant Reddit posts found.\n")
+
+    # Google News
+    news = fetch_google_news(stock, lookback_days=7)
+    if news:
+        news_prompt = build_news_prompt(stock, news[:10])
+        print("\n📰 Google News Sentiment:\n")
+        print(call_perplexity(news_prompt))
+    else:
+        print("\n📰 No recent news found.\n")
