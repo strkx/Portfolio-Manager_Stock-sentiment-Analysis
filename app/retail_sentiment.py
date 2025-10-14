@@ -6,10 +6,10 @@ from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
 # Import tweets from twitter_scraper
-from twitter_scraper import fetch_tweets  
+from app.twitter_scraper import fetch_tweets  
 
 # Import Google News fetcher
-from google_news_fetcher import fetch_google_news
+from app.google_news_fetcher import fetch_google_news
 
 # Load environment variables
 load_dotenv()
@@ -180,7 +180,51 @@ def call_perplexity(prompt):
     return resp.json()["choices"][0]["message"]["content"]
 
 
-# ---------- Main ----------
+# ---------- Unified Runner for All Sources ----------
+def run_all_sources(stock_name: str):
+    """
+    Collects and summarizes sentiment from Twitter, Reddit, and Google News.
+    Returns a dictionary with all results for integration with LLM fusion layer.
+    """
+    results = {"twitter": None, "reddit": None, "reddit_comments": None, "news": None}
+
+    # 🐦 Twitter
+    try:
+        tweets = fetch_tweets(stock_name, max_pages=5)
+        if tweets:
+            twitter_prompt = build_twitter_prompt(stock_name, tweets)
+            results["twitter"] = call_perplexity(twitter_prompt)
+    except Exception as e:
+        results["twitter"] = f"Error fetching Twitter data: {e}"
+
+    # 👥 Reddit
+    try:
+        posts = fetch_reddit_posts(stock_name, limit=100)
+        if posts:
+            reddit_prompt = build_reddit_prompt(stock_name, posts)
+            results["reddit"] = call_perplexity(reddit_prompt)
+
+            post_ids = [p[0] for p in posts]
+            comments = fetch_reddit_comments(post_ids, max_comments=5)
+            if comments:
+                reddit_comments_prompt = build_reddit_comments_prompt(stock_name, comments)
+                results["reddit_comments"] = call_perplexity(reddit_comments_prompt)
+    except Exception as e:
+        results["reddit"] = f"Error fetching Reddit data: {e}"
+
+    # 📰 Google News
+    try:
+        news = fetch_google_news(stock_name, lookback_days=7)
+        if news:
+            news_prompt = build_news_prompt(stock_name, news[:10])
+            results["news"] = call_perplexity(news_prompt)
+    except Exception as e:
+        results["news"] = f"Error fetching Google News data: {e}"
+
+    return results
+
+
+# ---------- Main (standalone CLI runner) ----------
 if __name__ == "__main__":
     stock = "Reliance Industries"
     if len(sys.argv) > 1:
@@ -188,38 +232,9 @@ if __name__ == "__main__":
 
     print(f"🔍 Analyzing Retail Sentiment for: {stock}")
 
-    # Twitter (via twitter_scraper)
-    tweets = fetch_tweets(stock, max_pages=5)
-    if tweets:
-        twitter_prompt = build_twitter_prompt(stock, tweets)
-        print("\n🐦 Twitter Sentiment:\n")
-        print(call_perplexity(twitter_prompt))
-    else:
-        print("\n🐦 No relevant tweets found.\n")
+    all_data = run_all_sources(stock)
 
-    # Reddit Posts + Comments
-    posts = fetch_reddit_posts(stock, limit=100)
-    if posts:
-        reddit_prompt = build_reddit_prompt(stock, posts)
-        print("\n👥 Reddit Post Sentiment:\n")
-        print(call_perplexity(reddit_prompt))
-
-        post_ids = [p[0] for p in posts]
-        comments = fetch_reddit_comments(post_ids, max_comments=5)
-        if comments:
-            reddit_comments_prompt = build_reddit_comments_prompt(stock, comments)
-            print("\n💬 Reddit Comments Sentiment:\n")
-            print(call_perplexity(reddit_comments_prompt))
-        else:
-            print("\n💬 No relevant Reddit comments found.\n")
-    else:
-        print("\n👥 No relevant Reddit posts found.\n")
-
-    # Google News
-    news = fetch_google_news(stock, lookback_days=7)
-    if news:
-        news_prompt = build_news_prompt(stock, news[:10])
-        print("\n📰 Google News Sentiment:\n")
-        print(call_perplexity(news_prompt))
-    else:
-        print("\n📰 No recent news found.\n")
+    print("\n🐦 Twitter Sentiment:\n", all_data.get("twitter", "N/A"))
+    print("\n👥 Reddit Post Sentiment:\n", all_data.get("reddit", "N/A"))
+    print("\n💬 Reddit Comments Sentiment:\n", all_data.get("reddit_comments", "N/A"))
+    print("\n📰 Google News Sentiment:\n", all_data.get("news", "N/A"))
