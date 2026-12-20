@@ -39,13 +39,24 @@ def clean_tweet(text: str) -> str:
     return text.strip()
 
 # ----------------- FETCH TWEETS -----------------
-def fetch_tweets(query: str, max_pages: int = 5):
+def fetch_tweets(query: str, max_pages: int = 5, *, provider: str = "twitterapi_io"):
+    """Fetch up to max_pages of recent search results, then apply the finance filter.
+
+    Use --provider blipbird in the CLI with a separate BLIPBIRD_API_KEY.
+    Returned posts are billable before filtering. The web caller stays on its default.
     """
-    Fetch tweets from TwitterAPI.io (20 per page).
-    Handles pagination with cursor and free-tier rate limit (1 request/5s).
-    Filters tweets within last 10 days only.
-    """
-    headers = {"X-API-Key": TWITTER_API_KEY}
+    if provider not in ("twitterapi_io", "blipbird"):
+        raise ValueError("Unknown search provider")
+    blipbird = provider == "blipbird"
+    if blipbird:
+        key = os.getenv("BLIPBIRD_API_KEY", "").strip()
+        if not key:
+            raise ValueError("Set BLIPBIRD_API_KEY for Blipbird search")
+        url = "https://api.blipbird.com/twitter/tweet/advanced_search"
+    else:
+        key = TWITTER_API_KEY
+        url = BASE_URL
+    headers = {"X-API-Key": key}
 
     end_date = datetime.utcnow()
     start_date = end_date - timedelta(days=10)
@@ -58,12 +69,20 @@ def fetch_tweets(query: str, max_pages: int = 5):
         "endDate": end_date.strftime("%Y-%m-%d")
     }
 
+    if blipbird:
+        # Advanced search uses X query operators, not separate date parameters.
+        params = {"query": f"({query}) since:{start_date:%Y-%m-%d}", "queryType": "Latest"}
+
+    seen_cursors = set()
     all_tweets = []
     for page in range(max_pages):
         try:
-            resp = requests.get(BASE_URL, headers=headers, params=params)
+            resp = requests.get(url, headers=headers, params=params.copy(),
+                                timeout=30, allow_redirects=False)
             if resp.status_code == 200:
                 data = resp.json()
+                if blipbird and not isinstance(data.get("tweets"), list):
+                    raise RuntimeError("Invalid search response")
                 tweets = data.get("tweets", [])
                 for t in tweets:
                     text = t.get("text", "").strip()
@@ -74,7 +93,13 @@ def fetch_tweets(query: str, max_pages: int = 5):
                 # Stop if no next page
                 if not data.get("has_next_page"):
                     break
-                params["cursor"] = data.get("next_cursor", "")
+                cursor = data.get("next_cursor")
+                if not cursor or cursor in seen_cursors:
+                    break
+                seen_cursors.add(cursor)
+                params["cursor"] = cursor
+            elif blipbird:
+                raise RuntimeError(f"Search failed (HTTP {resp.status_code})")
             elif resp.status_code == 429:
                 print("⏳ Rate limit hit. Waiting 6s...")
                 time.sleep(6)
@@ -83,10 +108,14 @@ def fetch_tweets(query: str, max_pages: int = 5):
                 print(f"❌ Error {resp.status_code}: {resp.text}")
                 break
 
-            # Respect free-tier limit (1 request per 5s)
-            time.sleep(6)
+            if not blipbird:
+                time.sleep(6)
 
         except Exception as e:
+            if blipbird:
+                if isinstance(e, RuntimeError):
+                    raise
+                raise RuntimeError("Search request failed") from None
             print(f"⚠️ Error fetching tweets: {e}")
             break
 
@@ -94,12 +123,21 @@ def fetch_tweets(query: str, max_pages: int = 5):
 
 # ----------------- MAIN -----------------
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Search for stock-related tweets.")
+    parser.add_argument("--provider", choices=("twitterapi_io", "blipbird"), default="twitterapi_io",
+                        help="Blipbird requires BLIPBIRD_API_KEY and bills posts before filtering.")
+    args = parser.parse_args()
     stock = input("Enter stock/company name to fetch tweets: ").strip()
     if not stock:
         print("❌ No stock name provided.")
         sys.exit(1)
 
-    tweets = fetch_tweets(stock, max_pages=5)  # ~100 tweets
+    try:
+        tweets = fetch_tweets(stock, max_pages=5, provider=args.provider)
+    except (ValueError, RuntimeError) as exc:
+        sys.exit(str(exc))
     if tweets:
         print(f"\n✅ Found {len(tweets)} relevant stock-related tweets about {stock} (last 10 days):\n")
         for i, tw in enumerate(tweets, 1):
